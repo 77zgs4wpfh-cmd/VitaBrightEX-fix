@@ -21,8 +21,12 @@
 #define NID_REGMGR_GET_KEY_INT     0x30977F95
 #define NID_REGMGR_SET_KEY_INT     0x23B99BDE
 
-#define REG_COLOR_SPACE   "/CONFIG/DISPLAY/color_space_mode"
-#define REG_RGB_RANGE     "/CONFIG/DISPLAY/rgb_range_mode"
+/* [FIX 1] The registry API takes (category, name, value), not (path, value).
+ * See docs.vitasdk.org: ksceRegMgrSetKeyInt(const char *category,
+ * const char *name, int buf).                                          */
+#define REG_DISPLAY_CATEGORY  "/CONFIG/DISPLAY"
+#define REG_COLOR_SPACE_NAME  "color_space_mode"
+#define REG_RGB_RANGE_NAME    "rgb_range_mode"
 
 /* ------------------------------------------------------------------ */
 /* Default brightness table (17 levels)                                */
@@ -46,26 +50,18 @@ static tai_hook_ref_t power_set_max_bright_ref = 0;
 static int (*ksceLcdGetBrightness)(void)                     = NULL;
 static int (*ksceLcdSetBrightness)(unsigned int brightness)  = NULL;
 static int (*ksceLcdSetDisplayColorSpaceMode)(int mode)      = NULL;
-static int (*ksceRegMgrGetKeyInt)(const char *key, int *val) = NULL;
-static int (*ksceRegMgrSetKeyInt)(const char *key, int val)  = NULL;
+/* [FIX 1] correct prototypes */
+static int (*ksceRegMgrGetKeyInt)(const char *category, const char *name, int *val) = NULL;
+static int (*ksceRegMgrSetKeyInt)(const char *category, const char *name, int val)  = NULL;
 
 static int g_lcd_hooks_active = 0;
+/* [FIX 5] LUT is loaded from disk once per (re)load, not on every enable,
+ * so values pushed by the editor are not overwritten.                  */
+static int g_lut_loaded = 0;
 
 /* ------------------------------------------------------------------ */
 /* Brightness index helpers                                            */
-/*                                                                     */
-/* H-4 fix: SceLcd's GetBrightness returns a raw 16-bit PWM value     */
-/* (same 0-65536 range as OLED).  The brightness table maps 17 levels  */
-/* to byte values 0-255 which the driver converts to PWM.             */
-/* We reverse-lookup the nearest table entry by comparing PWM values. */
 /* ------------------------------------------------------------------ */
-
-/*
- * Convert a raw PWM brightness value to a table index [0, 16].
- * The table maps index → 8-bit level, and the driver scales that to
- * a 16-bit PWM linearly: pwm = (level * 65535) / 255.
- * We find the nearest index by minimising |pwm - expected_pwm(i)|.
- */
 static int lcd_brightness_to_index(unsigned int brightness) {
     if (brightness == 0) return 16;  /* off / minimum */
     int best_idx = 0;
@@ -83,42 +79,74 @@ static int lcd_brightness_to_index(unsigned int brightness) {
 /* ------------------------------------------------------------------ */
 /* LCD brightness LUT file loader                                      */
 /* Format: one decimal value per line (0-255), 17 lines, # = comment. */
+/*                                                                     */
+/* [FIX 4] The old parser split any line longer than 15 characters     */
+/* into several "lines". The tail of a long comment then parsed as     */
+/* the number 0, which filled the table with zeros (backlight off).    */
+/* This version ignores over-long lines entirely, ignores any line     */
+/* that does not start with a digit, accepts a last line with no       */
+/* newline, and only commits the result if all 17 values were read.    */
 /* ------------------------------------------------------------------ */
-
 static int lcd_parse_lut_file(const char *path, uint8_t out[LCD_LUT_LEVELS]) {
+    uint8_t tmp[LCD_LUT_LEVELS];
+
     SceUID fd = ksceIoOpen(path, SCE_O_RDONLY, 6);
     if (fd < 0) return fd;
 
     int count = 0;
     char line[16];
     int li = 0;
+    int skip = 0;   /* current line is over-long: ignore the rest of it */
+    int eof = 0;
 
-    while (count < LCD_LUT_LEVELS) {
+    while (count < LCD_LUT_LEVELS && !eof) {
         char c;
         int r = ksceIoRead(fd, &c, 1);
-        if (r <= 0) break;
+        if (r <= 0) { eof = 1; c = '\n'; }   /* flush a final unterminated line */
+
         if (c == '\r') continue;
-        if (c == '\n' || li == (int)sizeof(line) - 1) {
-            line[li] = '\0';
-            li = 0;
-            if (line[0] == '#' || line[0] == '\0') continue;
-            int val = 0;
-            int i = 0;
-            for (; line[i] >= '0' && line[i] <= '9'; i++)
-                val = val * 10 + (line[i] - '0');
-            if (val < 0)   val = 0;
-            if (val > 255) val = 255;
-            out[count++] = (uint8_t)val;
-        } else {
-            line[li++] = c;
+
+        if (c != '\n') {
+            if (skip) continue;
+            if (li == 0 && (c == ' ' || c == '\t')) continue;  /* leading blanks */
+            if (li < (int)sizeof(line) - 1) line[li++] = c;
+            else skip = 1;
+            continue;
         }
+
+        /* End of line */
+        line[li] = '\0';
+        int ok = (!skip && li > 0 && line[0] >= '0' && line[0] <= '9');
+        li = 0;
+        skip = 0;
+        if (!ok) continue;   /* comment, blank, or garbage */
+
+        int val = 0;
+        for (int i = 0; line[i] >= '0' && line[i] <= '9'; i++) {
+            val = val * 10 + (line[i] - '0');
+            if (val > 255) val = 255;
+        }
+        tmp[count++] = (uint8_t)val;
     }
 
     ksceIoClose(fd);
+
     if (count < LCD_LUT_LEVELS) {
         LOG("[LCD] LUT file incomplete: %d/%d\n", count, LCD_LUT_LEVELS);
         return -1;
     }
+
+    int max = 0;
+    for (int i = 0; i < LCD_LUT_LEVELS; i++)
+        if (tmp[i] > max) max = tmp[i];
+    if (max == 0) {
+        LOG("[LCD] LUT file rejected: all zeros\n");
+        return -1;
+    }
+
+    for (int i = 0; i < LCD_LUT_LEVELS; i++)
+        out[i] = tmp[i];
+
     LOG("[LCD] LUT loaded from %s\n", path);
     return 0;
 }
@@ -129,6 +157,7 @@ static void lcd_load_lut(void) {
 
     int r = lcd_parse_lut_file(LCD_LUT_FILE1, lcd_brightness_values);
     if (r < 0) lcd_parse_lut_file(LCD_LUT_FILE2, lcd_brightness_values);
+    g_lut_loaded = 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -138,20 +167,21 @@ static void lcd_load_lut(void) {
 static void lcd_apply_color_enhancement(void) {
     int do_csm   = g_config.lcd_color_space_mode;
     int do_rgb   = g_config.lcd_rgb_range_mode;
-    /* lcd_saturation_boost is an alias for lcd_ips_enhance — either enables
-     * the live colour-space driver call */
+    /* lcd_saturation_boost is an alias for lcd_ips_enhance */
     int do_live  = g_config.lcd_ips_enhance || g_config.lcd_saturation_boost;
 
     if (!do_csm && !do_rgb && !do_live) return;
 
     if (ksceRegMgrSetKeyInt != NULL) {
+        int ret;
         if (do_csm) {
-            ksceRegMgrSetKeyInt(REG_COLOR_SPACE, 1);
-            LOG("[LCD] color_space_mode = 1\n");
+            /* [FIX 1] category + name + value */
+            ret = ksceRegMgrSetKeyInt(REG_DISPLAY_CATEGORY, REG_COLOR_SPACE_NAME, 1);
+            LOG("[LCD] color_space_mode = 1: 0x%08X\n", ret);
         }
         if (do_rgb) {
-            ksceRegMgrSetKeyInt(REG_RGB_RANGE, 1);
-            LOG("[LCD] rgb_range_mode = 1\n");
+            ret = ksceRegMgrSetKeyInt(REG_DISPLAY_CATEGORY, REG_RGB_RANGE_NAME, 1);
+            LOG("[LCD] rgb_range_mode = 1: 0x%08X\n", ret);
         }
     } else {
         LOG("[LCD] SceRegMgr unavailable\n");
@@ -165,6 +195,44 @@ static void lcd_apply_color_enhancement(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* [FIX 3] Sanity check for the hardcoded SceLcd table offset.         */
+/*                                                                     */
+/* The offsets below are fixed per firmware and are NOT resolved by    */
+/* NID, so a wrong offset on an untested firmware would overwrite      */
+/* unrelated SceLcd code/data. Before injecting we check that the      */
+/* offset lies inside segment 0 and that the 17 bytes there look like  */
+/* a brightness table (non-decreasing). If not, injection is skipped.  */
+/* ------------------------------------------------------------------ */
+static int lcd_table_offset_plausible(SceUID modid, uint32_t off) {
+    SceKernelModuleInfo mi;
+    mi.size = sizeof(mi);
+    int ret = ksceKernelGetModuleInfo(KERNEL_PID, modid, &mi);
+    if (ret < 0) {
+        LOG("[LCD] GetModuleInfo failed: 0x%08X\n", ret);
+        return 0;
+    }
+
+    if (mi.segments[0].vaddr == NULL ||
+        (uint32_t)off + LCD_LUT_LEVELS > (uint32_t)mi.segments[0].memsz) {
+        LOG("[LCD] table offset 0x%X outside segment 0 (memsz 0x%X)\n",
+            off, (unsigned)mi.segments[0].memsz);
+        return 0;
+    }
+
+    const uint8_t *p = (const uint8_t *)mi.segments[0].vaddr + off;
+    for (int i = 0; i < LCD_LUT_LEVELS; i++)
+        LOG("[LCD] stock[%d] = %u\n", i, p[i]);
+
+    for (int i = 1; i < LCD_LUT_LEVELS; i++) {
+        if (p[i] < p[i - 1]) {
+            LOG("[LCD] data at offset 0x%X is not a monotonic table\n", off);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* Hooks                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -172,19 +240,17 @@ int hook_ksceLcdSetBrightness(unsigned int brightness) {
     if (brightness != 1)
         return TAI_CONTINUE(int, lcd_set_brightness_ref, brightness);
 
-    /* Inactivity dim — only allow if the current level is above idx 4
-     * (the middle of the default range), to prevent paradoxical brighten */
+    /* Inactivity dim: only allow if the current level is above idx 4 */
     if (ksceLcdGetBrightness == NULL)
         return TAI_CONTINUE(int, lcd_set_brightness_ref, brightness);
 
     unsigned int old_brightness = (unsigned int)ksceLcdGetBrightness();
     int old_index = lcd_brightness_to_index(old_brightness);
 
-    /* Allow dim only if current brightness maps to index > 4 */
     if (old_index > 4)
         return TAI_CONTINUE(int, lcd_set_brightness_ref, brightness);
 
-    /* Already very dim — keep current to avoid raising brightness */
+    /* Already very dim: keep current to avoid raising brightness */
     return TAI_CONTINUE(int, lcd_set_brightness_ref, old_brightness);
 }
 
@@ -201,7 +267,8 @@ int hook_kscePowerSetDisplayMaxBrightnessForLcd(int limit) {
 void lcd_enable_hooks(void) {
     if (g_lcd_hooks_active) return;
 
-    lcd_load_lut();
+    if (!g_lut_loaded)
+        lcd_load_lut();
 
     tai_module_info_t info;
     info.size = sizeof(tai_module_info_t);
@@ -217,8 +284,9 @@ void lcd_enable_hooks(void) {
         NID_LCD_SET_BRIGHTNESS, (uintptr_t *)&ksceLcdSetBrightness);
     LOG("[LCD] SetBrightness: 0x%08X -> %p\n", ret, ksceLcdSetBrightness);
 
-    module_get_export_func(KERNEL_PID, "SceLcd", TAI_ANY_LIBRARY,
+    ret = module_get_export_func(KERNEL_PID, "SceLcd", TAI_ANY_LIBRARY,
         NID_LCD_SET_COLOR_SPACE, (uintptr_t *)&ksceLcdSetDisplayColorSpaceMode);
+    LOG("[LCD] SetColorSpace: 0x%08X -> %p\n", ret, ksceLcdSetDisplayColorSpaceMode);
 
     if (ksceLcdGetBrightness == NULL || ksceLcdSetBrightness == NULL) {
         LOG("[LCD] Critical NID resolution failed\n"); return;
@@ -239,11 +307,7 @@ void lcd_enable_hooks(void) {
 
     lcd_apply_color_enhancement();
 
-    /*
-     * C-3 fix: removed the unsafe scan-from-function-address approach.
-     * Use versioned offsets only. The fallback (default case) covers
-     * 3.65–3.74 which all share the same SceLcd binary layout.
-     */
+    /* Versioned offsets (NOT NID based, despite the README). */
     uint32_t table_off;
     switch (sw_version >> 16) {
     case 0x360:
@@ -252,19 +316,35 @@ void lcd_enable_hooks(void) {
     case 0x365: case 0x367: case 0x368: case 0x369: case 0x370:
     case 0x371: case 0x372: case 0x373: case 0x374:
     default:
-        /* 3.65–3.74 all share the same SceLcd layout */
         table_off = 0x1B48;
         break;
     }
     LOG("[LCD] Table offset 0x%08X for fw 0x%08X\n", table_off, sw_version);
 
-    lcd_table_inject = taiInjectDataForKernel(KERNEL_PID, info.modid, 0,
-                                              table_off,
-                                              lcd_brightness_values,
-                                              sizeof(lcd_brightness_values));
-    LOG("[LCD] taiInjectData: 0x%08X\n", lcd_table_inject);
+    /* [FIX 3] only inject if the offset looks right for this firmware */
+    if (lcd_table_offset_plausible(info.modid, table_off)) {
+        lcd_table_inject = taiInjectDataForKernel(KERNEL_PID, info.modid, 0,
+                                                  table_off,
+                                                  lcd_brightness_values,
+                                                  sizeof(lcd_brightness_values));
+        LOG("[LCD] taiInjectData: 0x%08X\n", lcd_table_inject);
+    } else {
+        LOG("[LCD] table injection skipped (unverified offset)\n");
+    }
 
-    ksceLcdSetBrightness(ksceLcdGetBrightness());
+    /* [FIX 2] The old code called SetBrightness(GetBrightness()) blindly.
+     * Before the panel has finished initialising GetBrightness() can be 0,
+     * which turns the backlight off (black screen). Only re-apply a
+     * non-zero value.                                                   */
+    {
+        int cur = ksceLcdGetBrightness();
+        if (cur > 0) {
+            int r = ksceLcdSetBrightness((unsigned int)cur);
+            LOG("[LCD] re-apply brightness %d: 0x%08X\n", cur, r);
+        } else {
+            LOG("[LCD] brightness %d, not re-applying\n", cur);
+        }
+    }
 
     lcd_set_brightness_hook = taiHookFunctionExportForKernel(KERNEL_PID,
         &lcd_set_brightness_ref, "SceLcd", TAI_ANY_LIBRARY,
@@ -279,7 +359,7 @@ void lcd_enable_hooks(void) {
     g_lcd_hooks_active = 1;
 }
 
-void lcd_disable_hooks(void) {
+static void lcd_disable_hooks_internal(void) {
     ksceLcdGetBrightness = NULL;  /* NULL out before releasing hook */
 
     if (lcd_table_inject >= 0) {
@@ -296,6 +376,12 @@ void lcd_disable_hooks(void) {
         power_set_max_bright_ref  = 0;
     }
     g_lcd_hooks_active = 0;
+}
+
+void lcd_disable_hooks(void) {
+    lcd_disable_hooks_internal();
+    /* A normal disable/enable cycle (reload) re-reads the LUT from disk. */
+    g_lut_loaded = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -315,9 +401,11 @@ int vitabrightLcdSetBrightnessValues(uint8_t in[LCD_LUT_LEVELS]) {
     int state;
     ENTER_SYSCALL(state);
 
-    lcd_disable_hooks();
+    lcd_disable_hooks_internal();
     ksceKernelMemcpyUserToKernel(lcd_brightness_values, (const void *)in,
                                  LCD_LUT_LEVELS * sizeof(uint8_t));
+    /* [FIX 5] keep the values we just received; do not reload from disk */
+    g_lut_loaded = 1;
     lcd_enable_hooks();
 
     EXIT_SYSCALL(state);
