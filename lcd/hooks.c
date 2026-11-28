@@ -11,6 +11,12 @@
 #include <psp2kern/io/fcntl.h>
 #include <taihen.h>
 
+/* Diagnostic build variant (see main.c). Variants 1-2 avoid the
+ * SceModulemgrForKernel import used by the offset check. */
+#ifndef VBEX_VARIANT
+#define VBEX_VARIANT 3
+#endif
+
 /* ------------------------------------------------------------------ */
 /* NID constants                                                       */
 /* ------------------------------------------------------------------ */
@@ -205,6 +211,10 @@ static void lcd_apply_color_enhancement(void) {
 /* a brightness table (non-decreasing). If not, injection is skipped.  */
 /* ------------------------------------------------------------------ */
 static int lcd_table_offset_plausible(SceUID modid, uint32_t off) {
+#if VBEX_VARIANT < 3
+    (void)modid; (void)off;
+    return 0;
+#else
     SceKernelModuleInfo mi;
     mi.size = sizeof(mi);
     int ret = ksceKernelGetModuleInfo(KERNEL_PID, modid, &mi);
@@ -231,6 +241,7 @@ static int lcd_table_offset_plausible(SceUID modid, uint32_t off) {
         }
     }
     return 1;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
