@@ -4,14 +4,19 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: vitasdk/vitasdk:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - name: Build plugin
         run: |
+          printf '\nadd_definitions(-DVBEX_VARIANT=%s)\n' ${{ matrix.variant }} >> CMakeLists.txt
           mkdir build && cd build
           cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           make
       - uses: actions/upload-artifact@v4
         with:
-          name: vitabright-skprx
-          path: build/*.skprx
+          name: vitabright-variant-${{ matrix.variant }}
+          path: build/vitabright.skprx
