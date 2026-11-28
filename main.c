@@ -2,6 +2,7 @@
 #include <psp2kern/kernel/modulemgr.h>
 #include <psp2kern/kernel/sysroot.h>
 #include <psp2kern/kernel/threadmgr.h>
+#include <psp2kern/io/fcntl.h>
 #include <taihen.h>
 
 #include "main.h"
@@ -12,18 +13,44 @@
 #include "screen_filter.h"
 
 /* ------------------------------------------------------------------ */
-/* Build-time switches for diagnosing the Vita 2000 boot hang          */
+/* DIAGNOSTIC: independent breadcrumb file, does not use log.c.        */
+/* Writes ur0:data/vbex_diag.txt so we can tell whether the plugin     */
+/* starts at all and how far it gets.                                  */
 /* ------------------------------------------------------------------ */
+static void diag_write(const char *s, int n) {
+    SceUID fd = ksceIoOpen("ur0:data/vbex_diag.txt",
+                           SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 6);
+    if (fd < 0) return;
+    ksceIoWrite(fd, s, n);
+    ksceIoClose(fd);
+}
 
-/* How long the LCD worker waits (ms) before touching display/registry
- * code. Kernel plugins load before the display stack is ready, so doing
- * this work inside module_start() is the prime suspect for the hang.   */
+static void diag(const char *msg) {
+    int n = 0;
+    while (msg[n]) n++;
+    diag_write(msg, n);
+}
+
+static void diag_hex(const char *label, unsigned v) {
+    char buf[64];
+    int n = 0;
+    while (label[n] && n < 40) { buf[n] = label[n]; n++; }
+    buf[n++] = ' '; buf[n++] = '0'; buf[n++] = 'x';
+    for (int i = 28; i >= 0; i -= 4) {
+        int d = (v >> i) & 0xF;
+        buf[n++] = (char)(d < 10 ? '0' + d : 'A' + d - 10);
+    }
+    buf[n++] = '\n';
+    diag_write(buf, n);
+}
+
+/* ------------------------------------------------------------------ */
+/* Build-time switches                                                 */
+/* ------------------------------------------------------------------ */
 #ifndef VBEX_LCD_DEFER_MS
 #define VBEX_LCD_DEFER_MS 5000
 #endif
 
-/* Set to 1 to skip the screen filter on LCD entirely. Use this to tell
- * whether the filter or the LCD colour-space code is what hangs.       */
 #ifndef VBEX_LCD_SKIP_FILTER
 #define VBEX_LCD_SKIP_FILTER 0
 #endif
@@ -34,26 +61,27 @@ int g_is_oled = 0;
 static SceUID g_lcd_worker = -1;
 static volatile int g_stop = 0;
 
-/* Everything that may touch LCD driver / registry / IFTU state. */
 static void lcd_init_all(void) {
-    LOG("[LCD] deferred init: config\n");
+    diag("worker: config_load\n");
     config_load();
 
-    LOG("[LCD] deferred init: hooks\n");
+    diag("worker: lcd_enable_hooks\n");
     lcd_enable_hooks();
+    diag("worker: hooks done\n");
 
 #if !VBEX_LCD_SKIP_FILTER
-    LOG("[LCD] deferred init: filter\n");
+    diag("worker: filter\n");
     screen_filter_load_config();
     screen_filter_apply(0);
+    diag("worker: filter done\n");
 #endif
-    LOG("[LCD] deferred init: done\n");
+    diag("worker: ALL DONE\n");
 }
 
 static int lcd_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
+    diag("worker: started\n");
 
-    /* Sleep in short slices so module_stop can interrupt us. */
     for (int waited = 0; waited < VBEX_LCD_DEFER_MS && !g_stop; waited += 100)
         ksceKernelDelayThread(100 * 1000);
 
@@ -66,40 +94,37 @@ static int lcd_worker(SceSize args, void *argp) {
 void _start() __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
     (void)argc; (void)args;
+    diag("module_start: entered\n");
     LOG("vitabrightex started...\n");
 
     sw_version = ksceKernelSysrootGetSystemSwVersion();
     LOG("[OS] version: %08X\n", sw_version);
+    diag_hex("fw version", sw_version);
 
-    /* Boot type indicator 1.
-     * See https://wiki.henkaku.xyz/vita/Sysroot#Boot_type_indicator_1
-     * Bit 0 set + bit 3 set (mask 0x09) = LCD device                 */
     int is_lcd = *(uint8_t *)(ksceKernelSysrootGetKblParam() + 0xE8) & 9;
     LOG("[OS] isLcd: %d\n", is_lcd);
+    diag_hex("is_lcd", (unsigned)is_lcd);
     g_is_oled = !is_lcd;
 
     if (is_lcd) {
-        /* Do NOT touch the LCD/registry/filter here. Defer to a thread. */
         g_lcd_worker = ksceKernelCreateThread("vbex_lcd_init", lcd_worker,
                                               0x40, 0x2000, 0, 0, NULL);
-        if (g_lcd_worker >= 0)
-            ksceKernelStartThread(g_lcd_worker, 0, NULL);
-        else
-            LOG("[LCD] failed to create worker thread: %08X\n", g_lcd_worker);
+        diag_hex("thread create", (unsigned)g_lcd_worker);
+        if (g_lcd_worker >= 0) {
+            int r = ksceKernelStartThread(g_lcd_worker, 0, NULL);
+            diag_hex("thread start", (unsigned)r);
+        }
     } else {
-        /* OLED path unchanged. */
         config_load();
         oled_enable_hooks();
         screen_filter_load_config();
         screen_filter_apply(g_is_oled);
     }
 
+    diag("module_start: returning\n");
     return SCE_KERNEL_START_SUCCESS;
 }
 
-/* ------------------------------------------------------------------ */
-/* Syscall: reload everything from disk (config + LUT + filter)       */
-/* ------------------------------------------------------------------ */
 int vitabrightReload(void) {
     int state;
     ENTER_SYSCALL(state);
@@ -135,7 +160,6 @@ int module_stop(SceSize argc, const void *args) {
         g_lcd_worker = -1;
     }
 
-    /* Restore identity filter before unloading */
     screen_filter_reset(g_is_oled);
     if (g_is_oled)
         oled_disable_hooks();
