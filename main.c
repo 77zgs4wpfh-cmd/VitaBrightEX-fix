@@ -13,10 +13,16 @@
 #include "screen_filter.h"
 
 /* ------------------------------------------------------------------ */
-/* DIAGNOSTIC: independent breadcrumb file, does not use log.c.        */
-/* Writes ur0:data/vbex_diag.txt so we can tell whether the plugin     */
-/* starts at all and how far it gets.                                  */
+/* DIAGNOSTIC VARIANTS (set by the build: -DVBEX_VARIANT=1/2/3)        */
+/*   1 = minimal: only writes a breadcrumb, no new imports             */
+/*   2 = adds the thread functions (SceThreadmgr import)               */
+/*   3 = full fix (adds SceModulemgr import + real LCD init)           */
 /* ------------------------------------------------------------------ */
+#ifndef VBEX_VARIANT
+#define VBEX_VARIANT 3
+#endif
+
+/* Independent breadcrumb file, does not use log.c. */
 static void diag_write(const char *s, int n) {
     SceUID fd = ksceIoOpen("ur0:data/vbex_diag.txt",
                            SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 6);
@@ -44,9 +50,6 @@ static void diag_hex(const char *label, unsigned v) {
     diag_write(buf, n);
 }
 
-/* ------------------------------------------------------------------ */
-/* Build-time switches                                                 */
-/* ------------------------------------------------------------------ */
 #ifndef VBEX_LCD_DEFER_MS
 #define VBEX_LCD_DEFER_MS 5000
 #endif
@@ -58,9 +61,11 @@ static void diag_hex(const char *label, unsigned v) {
 unsigned int sw_version = 0;
 int g_is_oled = 0;
 
+#if VBEX_VARIANT >= 2
 static SceUID g_lcd_worker = -1;
 static volatile int g_stop = 0;
 
+#if VBEX_VARIANT >= 3
 static void lcd_init_all(void) {
     diag("worker: config_load\n");
     config_load();
@@ -77,6 +82,7 @@ static void lcd_init_all(void) {
 #endif
     diag("worker: ALL DONE\n");
 }
+#endif
 
 static int lcd_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
@@ -85,16 +91,19 @@ static int lcd_worker(SceSize args, void *argp) {
     for (int waited = 0; waited < VBEX_LCD_DEFER_MS && !g_stop; waited += 100)
         ksceKernelDelayThread(100 * 1000);
 
+    diag("worker: delay finished\n");
+#if VBEX_VARIANT >= 3
     if (!g_stop)
         lcd_init_all();
-
+#endif
     return 0;
 }
+#endif /* VBEX_VARIANT >= 2 */
 
 void _start() __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
     (void)argc; (void)args;
-    diag("module_start: entered\n");
+    diag_hex("module_start: entered, variant", (unsigned)VBEX_VARIANT);
     LOG("vitabrightex started...\n");
 
     sw_version = ksceKernelSysrootGetSystemSwVersion();
@@ -106,6 +115,11 @@ int module_start(SceSize argc, const void *args) {
     diag_hex("is_lcd", (unsigned)is_lcd);
     g_is_oled = !is_lcd;
 
+#if VBEX_VARIANT == 1
+    /* Minimal test: do nothing else. */
+    diag("module_start: variant 1 returning\n");
+    return SCE_KERNEL_START_SUCCESS;
+#else
     if (is_lcd) {
         g_lcd_worker = ksceKernelCreateThread("vbex_lcd_init", lcd_worker,
                                               0x40, 0x2000, 0, 0, NULL);
@@ -123,6 +137,7 @@ int module_start(SceSize argc, const void *args) {
 
     diag("module_start: returning\n");
     return SCE_KERNEL_START_SUCCESS;
+#endif
 }
 
 int vitabrightReload(void) {
@@ -152,6 +167,7 @@ int vitabrightReload(void) {
 int module_stop(SceSize argc, const void *args) {
     (void)argc; (void)args;
 
+#if VBEX_VARIANT >= 2
     g_stop = 1;
     if (g_lcd_worker >= 0) {
         int ret;
@@ -159,6 +175,7 @@ int module_stop(SceSize argc, const void *args) {
         ksceKernelDeleteThread(g_lcd_worker);
         g_lcd_worker = -1;
     }
+#endif
 
     screen_filter_reset(g_is_oled);
     if (g_is_oled)
