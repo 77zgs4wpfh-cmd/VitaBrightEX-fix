@@ -62,6 +62,8 @@ target_link_libraries(vitabright
     SceSysmemForDriver_stub
     SceSysrootForKernel_stub
     SceSysrootForDriver_stub
+    SceThreadmgrForDriver_stub
+SceModulemgrForKernel_stub
 )
 
 set_target_properties(vitabright
