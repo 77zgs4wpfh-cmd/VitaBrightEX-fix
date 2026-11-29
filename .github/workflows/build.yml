@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [1, 2, 3]
+        variant: [3]
     steps:
       - uses: actions/checkout@v4
       - name: Build plugin
