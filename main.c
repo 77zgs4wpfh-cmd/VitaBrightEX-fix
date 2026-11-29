@@ -55,7 +55,7 @@ static void diag_hex(const char *label, unsigned v) {
 #endif
 
 #ifndef VBEX_LCD_SKIP_FILTER
-#define VBEX_LCD_SKIP_FILTER 0
+#define VBEX_LCD_SKIP_FILTER 1   /* screen filter hangs on Vita 2000: skip for now */
 #endif
 
 unsigned int sw_version = 0;
