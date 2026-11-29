@@ -210,14 +210,27 @@ static void lcd_apply_color_enhancement(void) {
 /* offset lies inside segment 0 and that the 17 bytes there look like  */
 /* a brightness table (non-decreasing). If not, injection is skipped.  */
 /* ------------------------------------------------------------------ */
+/* Resolved at runtime instead of linking SceModulemgrForKernel: an
+ * unresolvable import makes the Vita silently refuse to load the whole
+ * plugin. If the lookup fails we simply skip the check (and the
+ * injection).                                                         */
+#define NID_KERNEL_GET_MODULE_INFO 0xD269F915
+static int (*p_GetModuleInfo)(SceUID pid, SceUID modid, SceKernelModuleInfo *info) = NULL;
+
 static int lcd_table_offset_plausible(SceUID modid, uint32_t off) {
-#if VBEX_VARIANT < 3
-    (void)modid; (void)off;
-    return 0;
-#else
+    if (p_GetModuleInfo == NULL) {
+        int r = module_get_export_func(KERNEL_PID, "SceKernelModulemgr", TAI_ANY_LIBRARY,
+            NID_KERNEL_GET_MODULE_INFO, (uintptr_t *)&p_GetModuleInfo);
+        LOG("[LCD] GetModuleInfo lookup: 0x%08X -> %p\n", r, p_GetModuleInfo);
+    }
+    if (p_GetModuleInfo == NULL) {
+        LOG("[LCD] module info unavailable, skipping offset check\n");
+        return 0;
+    }
+
     SceKernelModuleInfo mi;
     mi.size = sizeof(mi);
-    int ret = ksceKernelGetModuleInfo(KERNEL_PID, modid, &mi);
+    int ret = p_GetModuleInfo(KERNEL_PID, modid, &mi);
     if (ret < 0) {
         LOG("[LCD] GetModuleInfo failed: 0x%08X\n", ret);
         return 0;
@@ -241,7 +254,6 @@ static int lcd_table_offset_plausible(SceUID modid, uint32_t off) {
         }
     }
     return 1;
-#endif
 }
 
 /* ------------------------------------------------------------------ */
