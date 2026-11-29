@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build plugin
         run: |
-          printf '\nadd_definitions(-DVBEX_VARIANT=%s)\n' ${{ matrix.variant }} >> CMakeLists.txt
+          printf '\nadd_definitions(-DVBEX_VARIANT=%s)\nadd_definitions(-DVBEX_LCD_SKIP_FILTER=1)\n' ${{ matrix.variant }} >> CMakeLists.txt
           mkdir build && cd build
           cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           make
